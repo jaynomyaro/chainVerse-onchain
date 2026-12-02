@@ -5,7 +5,12 @@
 - [Architecture Diagram](./docs/architecture.md)
 - [Escrow Lifecycle](./docs/escrow_lifecycle.md)
 - [Contract Events](./docs/events.md)
+- [Mentorship Public Identifiers](./docs/mentorship-identifiers.md)
+- [Mentorship Cohorts](./docs/mentorship-cohorts.md)
+- [Scholarship Service-Level Indicators](./docs/scholarship-sli.md)
+- [Mentor Credential Claims](./docs/mentor-credentials.md)
 - [Developer Setup Guide](./docs/setup.md)
+- [Capstone Workspace (CAPSTONE-047/048/049 design)](./docs/capstone/README.md)
 ## Requirements
 
 - Rust (latest stable)

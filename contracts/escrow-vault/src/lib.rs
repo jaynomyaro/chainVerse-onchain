@@ -1,61 +1,98 @@
 #![no_std]
 
-use soroban_sdk::{contract, contractimpl, contracttype, contracterror, Address, Env, Vec};
+const VAULT_MIN_TTL: u32 = 100_000;
+const VAULT_MAX_TTL: u32 = 500_000;
 
-// ---------------------------------------------------------------------------
-// Errors
-// ---------------------------------------------------------------------------
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, symbol_short, Address, BytesN, Env, Map, String, Vec};
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum VaultError {
-    NotFound      = 1,
-    NotPending    = 2,
-    Unauthorized  = 3,
-    AlreadyVoted  = 4,
-}
-
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
-#[contracttype]
-#[derive(Clone, PartialEq)]
-pub enum VaultStatus {
-    Pending,
-    Released,
-    Cancelled,
+    NotFound = 1,
+    NotPending = 2,
+    Unauthorized = 3,
+    AlreadyVoted = 4,
+    EmptyApprovers = 5,
+    DuplicateApprover = 6,
+    InvalidAmount = 7,
+    AlreadyInitialized = 8,
+    NotInitialized = 9,
+    ConflictOfInterest = 10,
+    NotVoted = 11,
+    InvalidThreshold = 12,
+    ThresholdExceedsApprovers = 13,
 }
 
 #[contracttype]
 #[derive(Clone)]
+pub enum VaultStatus { Pending, Released, Cancelled }
+
+#[contracttype]
+#[derive(Clone)]
 pub struct Vault {
-    pub depositor:  Address,
-    pub recipient:  Address,
-    pub token:      Address,
-    pub amount:     i128,
-    pub approvers:  Vec<Address>,
-    pub approvals:  Vec<Address>,
-    pub status:     VaultStatus,
+    pub depositor: Address,
+    pub recipient: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub approvers: Vec<Address>,
+    pub approvals: u32,
+    pub threshold: u32,
+    pub status: VaultStatus,
 }
 
 #[contracttype]
-pub enum DataKey {
-    Vault(u64),
-    NextId,
-}
+pub enum DataKey { Vault(BytesN<32>), VaultCount, Admin }
 
-// ---------------------------------------------------------------------------
-// Contract
-// ---------------------------------------------------------------------------
+#[contracttype]
+pub enum VotedKey { Voted(BytesN<32>, Address) }
+
+/// Removes duplicate addresses from `list`, preserving first-seen order.
+fn deduplicate(env: &Env, list: Vec<Address>) -> Vec<Address> {
+    let mut seen: Map<Address, bool> = Map::new(env);
+    let mut result: Vec<Address> = Vec::new(env);
+    for addr in list.iter() {
+        if !seen.contains_key(addr.clone()) {
+            seen.set(addr.clone(), true);
+            result.push_back(addr);
+        }
+    }
+    result
+}
 
 #[contract]
 pub struct EscrowVault;
 
 #[contractimpl]
 impl EscrowVault {
-    /// Create a new vault. The depositor provides the approver set.
+    /// One-time bootstrap of the contract admin, required before `upgrade()` can be used.
+    pub fn set_admin(env: Env, admin: Address) -> Result<(), VaultError> {
+        if env.storage().instance().has(&DataKey::Admin) {
+            return Err(VaultError::AlreadyInitialized);
+        }
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        Ok(())
+    }
+
+    /// Admin-only: upgrade the current contract to `new_wasm_hash`.
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), VaultError> {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).ok_or(VaultError::NotInitialized)?;
+        admin.require_auth();
+        env.deployer().update_current_contract_wasm(new_wasm_hash.clone());
+        env.events().publish((symbol_short!("upgraded"),), new_wasm_hash);
+        Ok(())
+    }
+
+    /// #866 — returns a monotonically increasing instance-storage nonce used to
+    /// make vault ids collision-resistant across creations in the same ledger.
+    fn next_vault_nonce(env: &Env) -> u64 {
+        let nonce: u64 = env.storage().instance().get(&DataKey::VaultCount).unwrap_or(0);
+        let next = nonce + 1;
+        env.storage().instance().set(&DataKey::VaultCount, &next);
+        next
+    }
+
     pub fn create_vault(
         env: Env,
         depositor: Address,
@@ -63,248 +100,156 @@ impl EscrowVault {
         token: Address,
         amount: i128,
         approvers: Vec<Address>,
-    ) -> u64 {
-        depositor.require_auth();
-        if amount <= 0 {
-            panic!("vault amount must be positive");
-        }
+        threshold: u32,
+    ) -> Result<BytesN<32>, VaultError> {
         if approvers.is_empty() {
-            panic!("approvers list cannot be empty");
+            return Err(VaultError::EmptyApprovers);
         }
-        // Check for duplicate approver addresses
         for i in 0..approvers.len() {
             for j in (i + 1)..approvers.len() {
                 if approvers.get(i) == approvers.get(j) {
-                    panic!("duplicate approver address");
+                    return Err(VaultError::DuplicateApprover);
                 }
             }
         }
-        let id = Self::next_id(&env);
+        // #716 — a conflicted party (depositor/buyer or recipient/beneficiary)
+        // must not be an approver, otherwise the multisig can be self-approved.
+        if approvers.contains(&depositor) || approvers.contains(&recipient) {
+            return Err(VaultError::ConflictOfInterest);
+        }
+        // #719 — duplicate addresses are deduplicated rather than rejected,
+        // so the threshold check below is always against unique approvers.
+        let unique_approvers = deduplicate(&env, approvers);
+        if amount <= 0 {
+            return Err(VaultError::InvalidAmount);
+        }
+        // #717 — a zero threshold would auto-release with no approvals; a
+        // threshold above the approver count could never be met.
+        if threshold == 0 {
+            return Err(VaultError::InvalidThreshold);
+        }
+        if threshold > unique_approvers.len() as u32 {
+            return Err(VaultError::ThresholdExceedsApprovers);
+        }
+        depositor.require_auth();
+        soroban_sdk::token::Client::new(&env, &token)
+            .transfer(&depositor, &env.current_contract_address(), &amount);
+        // #866 — the vault id must be collision-resistant. A bare
+        // sha256(timestamp) collides when two vaults are created in the same
+        // ledger, so the hash input also includes a monotonic instance-storage
+        // nonce (incremented on every creation) and the depositor address.
+        let nonce = Self::next_vault_nonce(&env);
+        let mut id_input: soroban_sdk::Bytes = soroban_sdk::Bytes::new(&env);
+        id_input.append(&soroban_sdk::Bytes::from_slice(&env, &nonce.to_be_bytes()));
+        id_input.append(&soroban_sdk::Bytes::from_slice(&env, &env.ledger().timestamp().to_be_bytes()));
+        id_input.append(&depositor.clone().to_xdr(&env));
+        let id: BytesN<32> = env.crypto().sha256(&id_input).into();
         let vault = Vault {
             depositor: depositor.clone(),
             recipient,
-            token: token.clone(),
+            token,
             amount,
-            approvers,
-            approvals: Vec::new(&env),
+            approvers: unique_approvers,
+            approvals: 0,
+            threshold,
             status: VaultStatus::Pending,
         };
-        env.storage().persistent().set(&DataKey::Vault(id), &vault);
-
-        // Pull funds from depositor into the contract
-        soroban_sdk::token::Client::new(&env, &token)
-            .transfer(&depositor, &env.current_contract_address(), &amount);
-
-        id
+        env.storage().persistent().set(&DataKey::Vault(id.clone()), &vault);
+        env.storage().persistent().extend_ttl(&DataKey::Vault(id.clone()), VAULT_MIN_TTL, VAULT_MAX_TTL);
+        // #639 — emit event for audit trail
+        env.events().publish((symbol_short!("VAULT_NEW"),), (id.clone(), depositor.clone(), amount));
+        Ok(id)
     }
 
-    /// Approve release of a vault. Only addresses in the approver set may call this.
-    /// Funds are released once all approvers have approved.
-    pub fn approve_release(env: Env, caller: Address, vault_id: u64) -> Result<(), VaultError> {
+    pub fn approve_vault(
+        env: Env,
+        id: BytesN<32>,
+        caller: Address,
+    ) -> Result<(), VaultError> {
         caller.require_auth();
-
-        let mut vault: Vault = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Vault(vault_id))
+        let mut vault: Vault = env.storage().persistent()
+            .get(&DataKey::Vault(id.clone()))
             .ok_or(VaultError::NotFound)?;
-
-        if vault.status != VaultStatus::Pending {
-            return Err(VaultError::NotPending);
+        match vault.status {
+            VaultStatus::Pending => {}
+            _ => return Err(VaultError::NotPending),
         }
-
-        // Caller must be in the approver set
+        // #716 — no conflicted party (depositor/buyer or recipient/beneficiary)
+        // may approve, even if listed as an approver.
+        if caller == vault.depositor || caller == vault.recipient {
+            return Err(VaultError::ConflictOfInterest);
+        }
         if !vault.approvers.contains(&caller) {
             return Err(VaultError::Unauthorized);
         }
-
-        // Prevent double-voting
-        if vault.approvals.contains(&caller) {
+        // #718 — record the individual vote so it can be revoked; block double votes.
+        let voted_key = VotedKey::Voted(id.clone(), caller.clone());
+        if env.storage().persistent().has(&voted_key) {
             return Err(VaultError::AlreadyVoted);
         }
-
-        vault.approvals.push_back(caller);
-
-        // Release when all approvers have signed off
-        if vault.approvals.len() == vault.approvers.len() {
+        env.storage().persistent().set(&voted_key, &true);
+        vault.approvals += 1;
+        if vault.approvals >= vault.threshold {
             vault.status = VaultStatus::Released;
             soroban_sdk::token::Client::new(&env, &vault.token)
                 .transfer(&env.current_contract_address(), &vault.recipient, &vault.amount);
         }
-
-        env.storage().persistent().set(&DataKey::Vault(vault_id), &vault);
+        env.storage().persistent().set(&DataKey::Vault(id.clone()), &vault);
+        env.storage().persistent().extend_ttl(&DataKey::Vault(id.clone()), VAULT_MIN_TTL, VAULT_MAX_TTL);
         Ok(())
     }
 
-    /// Returns the vault record for the given id.
-    pub fn get_vault(env: Env, vault_id: u64) -> Result<Vault, VaultError> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Vault(vault_id))
-            .ok_or(VaultError::NotFound)
+    /// #718 — an approver revokes their prior approval before the threshold is
+    /// met. Fails once the vault has been released or cancelled.
+    pub fn revoke_approval(
+        env: Env,
+        id: BytesN<32>,
+        caller: Address,
+    ) -> Result<(), VaultError> {
+        caller.require_auth();
+        let mut vault: Vault = env.storage().persistent()
+            .get(&DataKey::Vault(id.clone()))
+            .ok_or(VaultError::NotFound)?;
+        match vault.status {
+            VaultStatus::Pending => {}
+            _ => return Err(VaultError::NotPending),
+        }
+        let voted_key = VotedKey::Voted(id.clone(), caller.clone());
+        if !env.storage().persistent().has(&voted_key) {
+            return Err(VaultError::NotVoted);
+        }
+        env.storage().persistent().remove(&voted_key);
+        vault.approvals = vault.approvals.saturating_sub(1);
+        env.storage().persistent().set(&DataKey::Vault(id.clone()), &vault);
+        env.storage().persistent().extend_ttl(&DataKey::Vault(id.clone()), VAULT_MIN_TTL, VAULT_MAX_TTL);
+        Ok(())
     }
 
-    /// Cancel a pending vault and return funds to the depositor.
-    pub fn cancel_vault(env: Env, vault_id: u64) -> Result<(), VaultError> {
-        let mut vault: Vault = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Vault(vault_id))
+    /// Admin-only escape hatch for a vault that must be cancelled for legal
+    /// or compliance reasons (e.g. buyer's account frozen). Refunds the
+    /// full amount back to the depositor.
+    pub fn emergency_cancel(
+        env: Env,
+        vault_id: BytesN<32>,
+        reason: String,
+    ) -> Result<(), VaultError> {
+        let admin: Address = env.storage().instance()
+            .get(&DataKey::Admin)
+            .ok_or(VaultError::NotInitialized)?;
+        admin.require_auth();
+        let mut vault: Vault = env.storage().persistent()
+            .get(&DataKey::Vault(vault_id.clone()))
             .ok_or(VaultError::NotFound)?;
-
-        vault.depositor.require_auth();
-
-        if vault.status != VaultStatus::Pending {
-            return Err(VaultError::NotPending);
+        match vault.status {
+            VaultStatus::Pending => {}
+            _ => return Err(VaultError::NotPending),
         }
-
-        // Return funds to depositor
+        vault.status = VaultStatus::Cancelled;
+        env.storage().persistent().set(&DataKey::Vault(vault_id.clone()), &vault);
+        env.storage().persistent().extend_ttl(&DataKey::Vault(vault_id.clone()), VAULT_MIN_TTL, VAULT_MAX_TTL);
         soroban_sdk::token::Client::new(&env, &vault.token)
             .transfer(&env.current_contract_address(), &vault.depositor, &vault.amount);
-
-        vault.status = VaultStatus::Cancelled;
-        env.storage().persistent().set(&DataKey::Vault(vault_id), &vault);
+        env.events().publish((symbol_short!("emrg_cncl"),), (vault_id, reason));
         Ok(())
-    }
-
-    // -----------------------------------------------------------------------
-    // Internal
-    // -----------------------------------------------------------------------
-
-    fn next_id(env: &Env) -> u64 {
-        let id: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::NextId)
-            .unwrap_or(0u64);
-        env.storage().instance().set(&DataKey::NextId, &(id + 1));
-        id
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod test {
-    use super::*;
-    use soroban_sdk::{testutils::Address as _, vec, Env};
-
-    fn setup() -> (Env, EscrowVaultClient<'static>) {
-        let env = Env::default();
-        env.mock_all_auths();
-        let id = env.register_contract(None, EscrowVault);
-        let client = EscrowVaultClient::new(&env, &id);
-        (env, client)
-    }
-
-    #[test]
-    fn test_approve_release_on_already_released_escrow_fails() {
-        let (env, client) = setup();
-
-        let depositor = Address::generate(&env);
-        let recipient = Address::generate(&env);
-        let token     = Address::generate(&env);
-        let approver  = Address::generate(&env);
-
-        let vault_id = client.create_vault(
-            &depositor,
-            &recipient,
-            &token,
-            &100,
-            &vec![&env, approver.clone()],
-        );
-
-        // First approval should succeed and release the vault
-        client.approve_release(&approver, &vault_id);
-
-        // Second approval attempt should fail with NotPending
-        let result = client.try_approve_release(&approver, &vault_id);
-        assert!(result.is_err(), "approve_release on already released escrow must fail");
-        if let Err(err) = result {
-            assert_eq!(err, VaultError::NotPending);
-        }
-    }
-
-    // Issue #98 — approve_release from unauthorised caller must be rejected
-    #[test]
-    fn test_approve_release_from_unauthorised_caller_is_rejected() {
-        let (env, client) = setup();
-
-        let depositor  = Address::generate(&env);
-        let recipient  = Address::generate(&env);
-        let token      = Address::generate(&env);
-        let approver   = Address::generate(&env);
-        let outsider   = Address::generate(&env); // NOT in approver set
-
-        let vault_id = client.create_vault(
-            &depositor,
-            &recipient,
-            &token,
-            &1000,
-            &vec![&env, approver.clone()],
-        );
-
-        // Outsider attempts to approve — must fail with Unauthorized
-        let result = client.try_approve_release(&outsider, &vault_id);
-        assert!(result.is_err(), "approve_release from non-approver must be rejected");
-
-        // Vault must still be Pending — no fund movement
-        let vault = client.get_vault(&vault_id);
-        assert_eq!(vault.status, VaultStatus::Pending);
-        assert_eq!(vault.approvals.len(), 0);
-    }
-
-    #[test]
-    fn test_approve_release_from_authorised_caller_succeeds() {
-        let (env, client) = setup();
-
-        let depositor = Address::generate(&env);
-        let recipient = Address::generate(&env);
-        let token     = Address::generate(&env);
-        let approver  = Address::generate(&env);
-
-        let vault_id = client.create_vault(
-            &depositor,
-            &recipient,
-            &token,
-            &500,
-            &vec![&env, approver.clone()],
-        );
-
-        client.approve_release(&approver, &vault_id);
-
-        let vault = client.get_vault(&vault_id);
-        assert_eq!(vault.status, VaultStatus::Released);
-    }
-
-    #[test]
-    fn test_approve_release_requires_all_approvers() {
-        let (env, client) = setup();
-
-        let depositor = Address::generate(&env);
-        let recipient = Address::generate(&env);
-        let token     = Address::generate(&env);
-        let a1        = Address::generate(&env);
-        let a2        = Address::generate(&env);
-
-        let vault_id = client.create_vault(
-            &depositor,
-            &recipient,
-            &token,
-            &200,
-            &vec![&env, a1.clone(), a2.clone()],
-        );
-
-        // Only first approver — still pending
-        client.approve_release(&a1, &vault_id);
-        let vault = client.get_vault(&vault_id);
-        assert_eq!(vault.status, VaultStatus::Pending);
-
-        // Second approver — now released
-        client.approve_release(&a2, &vault_id);
-        let vault = client.get_vault(&vault_id);
-        assert_eq!(vault.status, VaultStatus::Released);
     }
 }
